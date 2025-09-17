@@ -60,7 +60,84 @@ print(f"Training class distribution: {Counter(y_train)}")
 print(f"Validation class distribution: {Counter(y_val)}")
 
 # ===============================================
-# 3. PyTorch Dataset and DataLoader
+# 3. SMOTE and Undersampling Implementation
+# ===============================================
+def simple_smote(X, y, target_ratio=0.1, random_state=42):
+    """Manual SMOTE implementation without using NearestNeighbors."""
+    np.random.seed(random_state)
+    
+    # Flatten X for processing
+    X_flat = X.reshape(X.shape[0], -1)
+    
+    # Separate classes
+    minority_indices = np.where(y == 1)[0]
+    majority_indices = np.where(y == 0)[0]
+    
+    X_minority = X_flat[minority_indices]
+    n_minority = len(minority_indices)
+    n_majority = len(majority_indices)
+    
+    # Instead of full balancing, aim for a reasonable ratio (e.g., 10% minority class)
+    total_target = int(n_majority / (1 - target_ratio))
+    n_synthetic = max(0, total_target - n_minority - n_majority)
+    
+    # Limit synthetic samples to avoid memory issues
+    n_synthetic = min(n_synthetic, n_minority * 10)  # Max 10x the minority samples
+    
+    print(f"Generating {n_synthetic} synthetic samples...")
+    
+    if n_synthetic <= 0:
+        return X, y
+    
+    # Generate synthetic samples
+    synthetic_samples = []
+    
+    for _ in range(n_synthetic):
+        # Randomly select a sample from the minority class
+        idx = np.random.randint(0, n_minority)
+        sample = X_minority[idx]
+        
+        # Randomly choose another sample from the minority class to generate a synthetic sample
+        neighbor_idx = np.random.randint(0, n_minority)
+        neighbor = X_minority[neighbor_idx]
+        
+        # Generate a synthetic sample by interpolating between the sample and its neighbor
+        gap = np.random.random()
+        synthetic = sample + gap * (neighbor - sample)
+        synthetic_samples.append(synthetic)
+    
+    synthetic_samples = np.array(synthetic_samples)
+    
+    # Combine original and synthetic data
+    X_resampled = np.vstack([X_flat, synthetic_samples])
+    y_resampled = np.hstack([y, np.ones(len(synthetic_samples))])
+    
+    # Reshape back to original shape
+    X_resampled = X_resampled.reshape(-1, *X.shape[1:])
+    
+    return X_resampled, y_resampled
+
+def random_undersample(X, y, random_state=42):
+    """Random undersampling of the majority class."""
+    np.random.seed(random_state)
+    
+    minority_indices = np.where(y == 1)[0]
+    majority_indices = np.where(y == 0)[0]
+    
+    n_minority = len(minority_indices)
+    n_majority = len(majority_indices)
+    
+    # Randomly sample the same number of majority samples as minority samples
+    majority_sampled_indices = np.random.choice(majority_indices, size=n_minority, replace=False)
+    
+    # Combine indices
+    sampled_indices = np.hstack([minority_indices, majority_sampled_indices])
+    sampled_indices = np.random.permutation(sampled_indices)
+    
+    return X[sampled_indices], y[sampled_indices]
+
+# ===============================================
+# 4. PyTorch Dataset and DataLoader with Balancing
 # ===============================================
 class CRISPRDataset(Dataset):
     def __init__(self, features, labels):
@@ -73,15 +150,8 @@ class CRISPRDataset(Dataset):
     def __getitem__(self, idx):
         return self.features[idx], self.labels[idx]
 
-# Create datasets and data loaders for original imbalanced data
-train_dataset = CRISPRDataset(X_train, y_train)
-val_dataset = CRISPRDataset(X_val, y_val)
-BATCH_SIZE = 64
-train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE)
-
 # ===============================================
-# 4. Enhanced Model with standard BCE Loss
+# 5. Enhanced Model with standard BCE Loss
 # ===============================================
 class CRISPR_CNN_2D(nn.Module):
     def __init__(self, dropout_rate=0.4):
@@ -92,8 +162,6 @@ class CRISPR_CNN_2D(nn.Module):
                               kernel_size=(3, 1), padding=(1, 0))
         self.pool = nn.MaxPool1d(kernel_size=2)
         self.dropout = nn.Dropout(dropout_rate)
-        self.batch_norm1 = nn.BatchNorm1d(64)
-        self.batch_norm2 = nn.BatchNorm1d(128)
         
         self.fc1 = nn.Linear(128 * 11, 256)
         self.fc2 = nn.Linear(256, 64)
@@ -105,13 +173,11 @@ class CRISPR_CNN_2D(nn.Module):
         # First conv layer
         x = torch.relu(self.conv1(x))
         x = x.squeeze(3)
-        x = self.batch_norm1(x)
         
         # Second conv layer
         x = x.unsqueeze(3)
         x = torch.relu(self.conv2(x))
         x = x.squeeze(3)
-        x = self.batch_norm2(x)
         
         # Pooling
         x = self.pool(x)
@@ -129,9 +195,8 @@ class CRISPR_CNN_2D(nn.Module):
         return torch.sigmoid(logits)
 
 # ===============================================
-# 5. Training Function
+# 6. Find Optimal Threshold
 # ===============================================
-
 def find_optimal_threshold(y_true, y_probs):
     """Find the optimal threshold based on F1 score"""
     thresholds = np.arange(0.1, 1.0, 0.01)  # Thresholds from 0.1 to 0.9
@@ -147,10 +212,16 @@ def find_optimal_threshold(y_true, y_probs):
     
     return best_threshold, best_f1
 
-
+# ===============================================
+# 7. Training Function with SMOTE + Undersampling
+# ===============================================
 def train_model():
     EPOCHS = 12
     
+    # Apply SMOTE + Undersampling
+    X_train_bal, y_train_bal = simple_smote(X_train, y_train, target_ratio=0.1)
+    X_train_bal, y_train_bal = random_undersample(X_train_bal, y_train_bal)
+
     # Initialize model and force GPU usage if available
     if torch.cuda.is_available():
         device = torch.device("cuda")
@@ -166,6 +237,13 @@ def train_model():
     
     print(f"\nTraining with standard BCE loss...")
     
+    # Create datasets and dataloaders
+    train_dataset = CRISPRDataset(X_train_bal, y_train_bal)
+    val_dataset = CRISPRDataset(X_val, y_val)
+    BATCH_SIZE = 64
+    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE)
+
     for epoch in range(EPOCHS):
         # Training
         model.train()
@@ -233,4 +311,4 @@ def train_model():
 # Run the training
 train_model()
 
-print("\nExperiment completed! This version trains on the original imbalanced data.")
+print("\nExperiment completed! This version trains on the SMOTE + Undersampling balanced data.")
